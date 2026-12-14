@@ -35,6 +35,8 @@ from telethon.sessions import StringSession
 BOT = "tdsiitmbot"
 IST = timezone(timedelta(hours=5, minutes=30))
 SUBMIT = re.compile(r"Reply to this message to submit to ([\w.-]+?)\.?\s*(?:\[|$)", re.M)
+COMMAND = re.compile(r"\bSend (/\w+)(?:@\w+)?\s+([A-Z][A-Z_]{2,})\b")  # "Send /test_agent HASH within 10 minutes"
+WITHIN = re.compile(r"within (\d+) minutes?", re.I)
 DEADLINE = re.compile(r"Deadline:\s*(\d{1,2}\s+\w{3})\w*,?\s+(\d{1,2}:\d{2}\s*[ap]m)\s*IST", re.I)
 SKIP = ("attendance", "participation", "split", "guess")
 CORRECT = re.compile(r"^\s*(correct\b|you finished|you.ve already completed)", re.I | re.M)
@@ -127,8 +129,18 @@ class Agent:
 
     # ---------- finding tasks and their state ----------
     def slug_of(self, msg):
-        m = SUBMIT.search(msg.raw_text or "")
-        return m[1] if m and msg.sender_id == self.bot.id else None
+        if msg.sender_id != self.bot.id:
+            return None
+        text = msg.raw_text or ""
+        if (m := SUBMIT.search(text)):
+            return m[1]
+        return (m := COMMAND.search(text)) and m[1].lstrip("/")
+
+    @staticmethod
+    def command_of(task):
+        """For "Send /cmd ANSWER" tasks, the command the answer goes after; None for reply-to-submit tasks."""
+        text = task.raw_text or ""
+        return None if SUBMIT.search(text) else (m := COMMAND.search(text)) and m[1]
 
     async def state(self, chat, task, slug):
         """(done, tries used today) for this task, from the chat history after it."""
@@ -143,7 +155,9 @@ class Agent:
         async for m in self.client.iter_messages(chat, min_id=min(copies) - 1, reverse=True, limit=1000):
             text = m.raw_text or ""
             if m.out or m.sender_id == self.me.id:
-                if m.reply_to_msg_id in copies or re.match(rf"/answer(@\w+)?\s+{re.escape(slug)}\b", text, re.I):
+                cmd = self.command_of(task)
+                if (m.reply_to_msg_id in copies or re.match(rf"/answer(@\w+)?\s+{re.escape(slug)}\b", text, re.I)
+                        or (cmd and re.match(rf"{re.escape(cmd)}(@\w+)?\s+\S", text))):
                     mine.append(m.id)
                     if m.date.astimezone(IST) >= today:
                         tries += 1
@@ -182,6 +196,8 @@ class Agent:
         if any(s in slug.lower() for s in self.skip):
             return
         dl = task_deadline(task.raw_text or "", task.date.astimezone(IST))
+        if not dl and (w := WITHIN.search(task.raw_text or "")):
+            dl = task.date.astimezone(IST) + timedelta(minutes=int(w[1]))
         if dl and datetime.now(IST) > dl:
             return
         done, tries = await self.state(chat, task, slug)
@@ -205,7 +221,9 @@ class Agent:
         now = datetime.now(IST).strftime("%d %b %Y %H:%M IST")
         msgs = [{"role": "system", "content": SYSTEM},
                 {"role": "user", "content": f"Now: {now}. Chat: {'my P2 group' if in_group else 'private chat with the bot'}. "
-                 f"Tries already used today: {tries} of {MAX_TRIES}.\n\nTask (slug {slug}):\n{task.raw_text}"}]
+                 f"Tries already used today: {tries} of {MAX_TRIES}.\n\nTask (slug {slug}):\n{task.raw_text}"
+                 + (f"\n\nsubmit only the value that replaces the placeholder: it is sent as `{self.command_of(task)} <value>`."
+                    if self.command_of(task) else "")}]
         verdicts, sent_group = [], 0
         for _ in range(MAX_STEPS):
             r = await self.http.post(LLM_URL, headers={"Authorization": f"Bearer {os.environ['AIPIPE_TOKEN']}"},
@@ -283,7 +301,9 @@ class Agent:
         return f"gave up after {MAX_STEPS} steps. Verdicts: {verdicts}"
 
     async def submit(self, chat, task, answer):
-        sent = await self.client.send_message(chat, answer, reply_to=task.id)
+        cmd = self.command_of(task)
+        sent = await (self.client.send_message(chat, f"{cmd} {answer}") if cmd
+                      else self.client.send_message(chat, answer, reply_to=task.id))
         for _ in range(40):
             await asyncio.sleep(3)
             async for m in self.client.iter_messages(chat, min_id=sent.id, reverse=True, limit=20):
